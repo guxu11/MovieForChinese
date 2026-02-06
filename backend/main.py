@@ -50,7 +50,12 @@ logger = logging.getLogger(__name__)
 # Settings
 class Settings(BaseSettings):
     glm_api_token: str = ""
-    glm_api_base: str = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    glm_api_base: str = "https://api.z.ai/api/paas/v4/chat/completions"
+    glm_model: str = "glm-4.7-flash"  # Default to flash for speed and cost-effectiveness
+    glm_temperature: float = 0.3
+    glm_max_tokens: int = 4000
+    glm_max_retries: int = 3
+    glm_retry_delay: float = 1.0  # seconds
     whisper_model: str = "base"
     max_upload_size: int = 500 * 1024 * 1024  # 500MB
     allowed_video_extensions: set = {'.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm'}
@@ -95,6 +100,7 @@ class SubtitleRequest(BaseModel):
     target_language: str = Field(default="auto", description="Target language for translation (or 'auto' to keep original)")
     translate: bool = Field(default=False, description="Whether to translate the subtitles")
     model_size: str = Field(default="base", description="Whisper model size (tiny, base, small, medium, large)")
+    input_language: Optional[str] = Field(default=None, description="Input language for transcription (None for auto-detect)")
 
 class ProcessingStatus(BaseModel):
     job_id: str
@@ -163,10 +169,10 @@ async def extract_audio(video_path: Path, audio_path: Path) -> bool:
         logger.error(f"Error extracting audio: {e}")
         return False
 
-async def transcribe_with_whisper(audio_path: Path, model_size: str) -> Optional[dict]:
+async def transcribe_with_whisper(audio_path: Path, model_size: str, input_language: Optional[str] = None) -> Optional[dict]:
     """Transcribe audio using whisper.cpp"""
     try:
-        logger.info(f"Transcribing with whisper.cpp using model: {model_size}")
+        logger.info(f"Transcribing with whisper.cpp using model: {model_size}, input language: {input_language or 'auto'}")
 
         # Check if model exists, download if needed
         model_path = MODELS_DIR / f"ggml-{model_size}.bin"
@@ -190,15 +196,20 @@ async def transcribe_with_whisper(audio_path: Path, model_size: str) -> Optional
                     model_path
                 )
 
-        # Run whisper.cpp
+        # Run whisper.cpp with language parameter if specified
         cmd = [
             str(WHISPER_CPP_DIR / 'build' / 'bin' / 'whisper-cli'),
             '-m', str(model_path),
             '-f', str(audio_path),
             '-of', str(audio_path.parent / audio_path.stem),
-            '-otxt', '-osrt', '-ovtt',
-            '-l', 'auto'  # Auto-detect language
+            '-otxt', '-osrt', '-ovtt'
         ]
+
+        # Add language parameter if specified
+        if input_language and input_language != 'auto':
+            cmd.extend(['-l', input_language])
+        else:
+            cmd.extend(['-l', 'auto'])
 
         process = await asyncio.create_subprocess_exec(
             *cmd,
@@ -219,7 +230,7 @@ async def transcribe_with_whisper(audio_path: Path, model_size: str) -> Optional
         result = {
             'text': '',
             'segments': [],
-            'detected_language': 'unknown'
+            'detected_language': input_language if input_language and input_language != 'auto' else 'unknown'
         }
 
         # Read transcript text
@@ -233,15 +244,15 @@ async def transcribe_with_whisper(audio_path: Path, model_size: str) -> Optional
                 srt_content = await f.read()
                 result['segments'] = parse_srt(srt_content)
 
-        # Try to detect language from whisper output
+        # Try to detect language from whisper output (only if auto-detect)
         stderr_text = stderr.decode()
-        if 'detected language:' in stderr_text.lower():
+        if (input_language is None or input_language == 'auto') and 'detected language:' in stderr_text.lower():
             for line in stderr_text.split('\n'):
                 if 'detected language:' in line.lower():
                     result['detected_language'] = line.split(':')[-1].strip().lower()
                     break
 
-        logger.info(f"Transcription complete. Detected language: {result['detected_language']}")
+        logger.info(f"Transcription complete. Language: {result['detected_language']}")
         return result
 
     except Exception as e:
@@ -287,10 +298,13 @@ def parse_srt(srt_content: str) -> List[dict]:
     return segments
 
 async def translate_text(text: str, target_language: str, source_language: str = "auto") -> Optional[str]:
-    """Translate text using GLM API"""
+    """Translate text using Z.AI GLM API with retry logic"""
     if not settings.glm_api_token:
         logger.error("GLM API token not configured")
         return None
+
+    if not text or not text.strip():
+        return text
 
     try:
         import httpx
@@ -315,69 +329,144 @@ async def translate_text(text: str, target_language: str, source_language: str =
 
 {text}"""
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                settings.glm_api_base,
-                headers={
-                    "Authorization": f"Bearer {settings.glm_api_token}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": "glm-4",
-                    "messages": [
-                        {"role": "user", "content": prompt}
-                    ],
-                    "temperature": 0.3,
-                    "max_tokens": 4000
-                },
-                timeout=120.0
-            )
+        # Retry logic with exponential backoff
+        for attempt in range(settings.glm_max_retries):
+            try:
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    response = await client.post(
+                        settings.glm_api_base,
+                        headers={
+                            "Authorization": f"Bearer {settings.glm_api_token}",
+                            "Content-Type": "application/json"
+                        },
+                        json={
+                            "model": settings.glm_model,
+                            "messages": [
+                                {"role": "user", "content": prompt}
+                            ],
+                            "temperature": settings.glm_temperature,
+                            "max_tokens": settings.glm_max_tokens
+                        }
+                    )
 
-            if response.status_code == 200:
-                data = response.json()
-                translated = data['choices'][0]['message']['content']
-                logger.info(f"Translation completed for {target_language}")
-                return translated
-            else:
-                logger.error(f"GLM API error: {response.status_code} - {response.text}")
+                    # Handle rate limiting (429)
+                    if response.status_code == 429:
+                        retry_after = response.headers.get('Retry-After', settings.glm_retry_delay * (2 ** attempt))
+                        wait_time = float(retry_after)
+                        logger.warning(f"Rate limited, waiting {wait_time}s before retry {attempt + 1}/{settings.glm_max_retries}")
+                        await asyncio.sleep(wait_time)
+                        continue
+
+                    # Handle successful response
+                    if response.status_code == 200:
+                        data = response.json()
+                        translated = data['choices'][0]['message']['content']
+                        logger.info(f"Translation completed for {target_language} (attempt {attempt + 1})")
+                        return translated
+
+                    # Handle other errors
+                    error_text = response.text
+                    try:
+                        error_data = response.json()
+                        error_detail = error_data.get('error', {}).get('message', error_text)
+                    except:
+                        error_detail = error_text
+
+                    logger.error(f"GLM API error (attempt {attempt + 1}/{settings.glm_max_retries}): {response.status_code} - {error_detail}")
+
+                    # Don't retry on client errors (4xx except 429)
+                    if 400 <= response.status_code < 500 and response.status_code != 429:
+                        return None
+
+                    # Wait before retry with exponential backoff
+                    if attempt < settings.glm_max_retries - 1:
+                        wait_time = settings.glm_retry_delay * (2 ** attempt)
+                        logger.info(f"Waiting {wait_time}s before retry...")
+                        await asyncio.sleep(wait_time)
+
+            except httpx.TimeoutException:
+                logger.error(f"Timeout error (attempt {attempt + 1}/{settings.glm_max_retries})")
+                if attempt < settings.glm_max_retries - 1:
+                    wait_time = settings.glm_retry_delay * (2 ** attempt)
+                    await asyncio.sleep(wait_time)
+                    continue
                 return None
 
+            except httpx.RequestError as e:
+                logger.error(f"Request error (attempt {attempt + 1}/{settings.glm_max_retries}): {e}")
+                if attempt < settings.glm_max_retries - 1:
+                    wait_time = settings.glm_retry_delay * (2 ** attempt)
+                    await asyncio.sleep(wait_time)
+                    continue
+                return None
+
+        logger.error(f"Max retries ({settings.glm_max_retries}) exceeded for translation")
+        return None
+
     except Exception as e:
-        logger.error(f"Error translating text: {e}")
+        logger.error(f"Unexpected error translating text: {e}")
         return None
 
 async def translate_segments(segments: List[dict], target_language: str, source_language: str) -> List[dict]:
-    """Translate subtitle segments in batches"""
+    """Translate subtitle segments in batches with chunking for long text"""
     if not segments:
         return segments
 
     try:
-        # Group segments into batches for better translation context
-        batch_size = 10
+        # Configuration for batching and chunking
+        batch_size = 10  # Number of segments per batch
+        max_chars_per_request = 6000  # Safe limit to avoid token limits
         translated_segments = []
 
         for i in range(0, len(segments), batch_size):
             batch = segments[i:i + batch_size]
             batch_text = '\n'.join([seg['text'] for seg in batch])
 
-            translated_batch_text = await translate_text(batch_text, target_language, source_language)
+            # Check if batch is too large and needs chunking
+            if len(batch_text) > max_chars_per_request:
+                logger.info(f"Batch {i}-{i+len(batch)} is too large ({len(batch_text)} chars), splitting into chunks")
 
-            if translated_batch_text:
-                translated_lines = translated_batch_text.split('\n')
+                # Split batch into smaller chunks
+                chunk_size = max(1, len(batch) // (len(batch_text) // max_chars_per_request + 1))
+                translated_batch_lines = []
+
+                for j in range(0, len(batch), chunk_size):
+                    chunk = batch[j:j + chunk_size]
+                    chunk_text = '\n'.join([seg['text'] for seg in chunk])
+
+                    logger.info(f"Translating chunk {j}-{j+len(chunk)} ({len(chunk_text)} chars)")
+                    translated_chunk = await translate_text(chunk_text, target_language, source_language)
+
+                    if translated_chunk:
+                        chunk_lines = translated_chunk.split('\n')
+                        translated_batch_lines.extend(chunk_lines)
+                    else:
+                        # If translation fails, keep original
+                        translated_batch_lines.extend([seg['text'] for seg in chunk])
 
                 # Map translated lines back to segments
                 for j, seg in enumerate(batch):
                     translated_seg = seg.copy()
-                    if j < len(translated_lines):
-                        translated_seg['text'] = translated_lines[j]
+                    if j < len(translated_batch_lines):
+                        translated_seg['text'] = translated_batch_lines[j]
                     translated_segments.append(translated_seg)
             else:
-                # If translation fails, keep original
-                translated_segments.extend(batch)
+                # Batch is within size limit, translate as-is
+                logger.info(f"Translating batch {i}-{i+len(batch)} ({len(batch_text)} chars)")
+                translated_batch_text = await translate_text(batch_text, target_language, source_language)
 
-            # Update job progress
-            progress = int((i + len(batch)) / len(segments) * 100)
-            # We'll update this from the main process function
+                if translated_batch_text:
+                    translated_lines = translated_batch_text.split('\n')
+
+                    # Map translated lines back to segments
+                    for j, seg in enumerate(batch):
+                        translated_seg = seg.copy()
+                        if j < len(translated_lines):
+                            translated_seg['text'] = translated_lines[j]
+                        translated_segments.append(translated_seg)
+                else:
+                    # If translation fails, keep original
+                    translated_segments.extend([seg.copy() for seg in batch])
 
         return translated_segments
 
@@ -412,14 +501,16 @@ async def burn_subtitles_to_video(
     try:
         logger.info(f"Burning subtitles from {subtitle_path} into {output_path}")
 
-        # For subtitles filter with paths, we need to escape properly
-        # Use filename= prefix to specify the subtitle file
-        sub_path_str = str(subtitle_path).replace('\\', '\\\\').replace(':', '\\:')
-
-        # Build the subtitles filter
-        # Try to avoid special characters in path by using filename=
-        subtitles_filter = f"subtitles={sub_path_str}"
-
+        # For FFmpeg subtitles filter with paths on macOS,
+        # use a simpler approach with filter_complex and single quotes
+        # The subtitles filter format: subtitles='path'
+        # For paths with special chars, we need proper escaping
+        
+        # Build the subtitles filter - use single quotes around the path
+        # and escape internal single quotes
+        path_str = str(subtitle_path).replace("'", "'\\''")
+        subtitles_filter = f"subtitles='{path_str}'"
+        
         cmd = [
             'ffmpeg', '-i', str(video_path),
             '-vf', subtitles_filter,
@@ -455,7 +546,8 @@ async def process_subtitles(
     video_path: Path,
     target_language: str,
     translate: bool,
-    model_size: str
+    model_size: str,
+    input_language: Optional[str] = None
 ):
     """Main subtitle processing pipeline"""
     try:
@@ -463,6 +555,12 @@ async def process_subtitles(
         jobs[job_id]['status'] = 'processing'
         jobs[job_id]['progress'] = 5
         jobs[job_id]['message'] = 'Starting processing...'
+
+        # Store input video path for preview
+        jobs[job_id]['input_video_path'] = str(video_path)
+        jobs[job_id]['input_language'] = input_language
+        jobs[job_id]['target_language'] = target_language
+        jobs[job_id]['translate'] = translate
 
         # Step 1: Extract audio
         jobs[job_id]['message'] = 'Extracting audio...'
@@ -481,7 +579,7 @@ async def process_subtitles(
         jobs[job_id]['message'] = 'Transcribing audio...'
         jobs[job_id]['progress'] = 30
 
-        transcription = await transcribe_with_whisper(audio_path, model_size)
+        transcription = await transcribe_with_whisper(audio_path, model_size, input_language)
         if not transcription:
             raise Exception("Failed to transcribe audio")
 
@@ -499,15 +597,28 @@ async def process_subtitles(
         jobs[job_id]['message'] = 'Generating subtitle files...'
         jobs[job_id]['progress'] = 80
 
-        base_name = f"{job_id}_{target_language if translate else 'original'}"
+        # Generate output filenames based on processing type
+        output_suffix = target_language if translate else 'original'
+        base_name = f"{job_id}_{output_suffix}"
 
-        # Write SRT
-        srt_path = OUTPUTS_DIR / f"{base_name}.srt"
-        write_srt(segments, srt_path)
+        # Store both original and translated subtitles if translation occurred
+        original_srt_path = OUTPUTS_DIR / f"{job_id}_original.srt"
+        original_vtt_path = OUTPUTS_DIR / f"{job_id}_original.vtt"
+        
+        # Always write original subtitles
+        write_srt(segments, original_srt_path)
+        write_vtt(segments, original_vtt_path)
 
-        # Write VTT
-        vtt_path = OUTPUTS_DIR / f"{base_name}.vtt"
-        write_vtt(segments, vtt_path)
+        # Write translated subtitles if translation happened
+        if translate and target_language != 'auto' and target_language != detected_language:
+            srt_path = OUTPUTS_DIR / f"{base_name}.srt"
+            vtt_path = OUTPUTS_DIR / f"{base_name}.vtt"
+            write_srt(segments, srt_path)
+            write_vtt(segments, vtt_path)
+        else:
+            # Use original as output
+            srt_path = original_srt_path
+            vtt_path = original_vtt_path
 
         # Step 5: Burn subtitles into video (if input was video)
         video_output_path = None
@@ -530,11 +641,18 @@ async def process_subtitles(
         jobs[job_id]['status'] = 'completed'
         jobs[job_id]['progress'] = 100
         jobs[job_id]['message'] = 'Processing complete!'
-        output_files = [str(srt_path), str(vtt_path)]
+        
+        # Collect all output files
+        output_files = [str(original_srt_path), str(original_vtt_path)]
+        if translate and target_language != 'auto' and target_language != detected_language:
+            output_files.append(str(srt_path))
+            output_files.append(str(vtt_path))
         if video_output_path and video_output_path.exists():
             output_files.append(str(video_output_path))
+        
         jobs[job_id]['output_files'] = output_files
         jobs[job_id]['detected_language'] = detected_language
+        jobs[job_id]['output_suffix'] = output_suffix
 
         logger.info(f"Job {job_id} completed successfully")
 
@@ -553,7 +671,9 @@ async def health_check():
         "status": "healthy",
         "ffmpeg": FFMPEG_AVAILABLE,
         "whisper": WHISPER_AVAILABLE,
-        "glm_configured": bool(settings.glm_api_token)
+        "glm_configured": bool(settings.glm_api_token),
+        "glm_model": settings.glm_model if settings.glm_api_token else "not_configured",
+        "glm_api_base": settings.glm_api_base if settings.glm_api_token else "not_configured"
     }
 
 @app.get("/api/jobs/{job_id}")
@@ -570,7 +690,8 @@ async def upload_file(
     file: UploadFile = File(...),
     target_language: str = Form("auto"),
     translate: bool = Form(False),
-    model_size: str = Form("base")
+    model_size: str = Form("base"),
+    input_language: Optional[str] = Form(None)
 ):
     """Upload a video/audio file for subtitle processing"""
 
@@ -604,7 +725,10 @@ async def upload_file(
         "message": "Upload received, processing...",
         "output_files": None,
         "error": None,
-        "filename": file.filename
+        "filename": file.filename,
+        "target_language": target_language,
+        "translate": translate,
+        "input_language": input_language
     }
 
     # Save uploaded file
@@ -620,7 +744,8 @@ async def upload_file(
         upload_path,
         target_language,
         translate,
-        model_size
+        model_size,
+        input_language
     )
 
     return {
@@ -635,7 +760,8 @@ async def process_local_file(
     file_path: str = Form(...),
     target_language: str = Form("auto"),
     translate: bool = Form(False),
-    model_size: str = Form("base")
+    model_size: str = Form("base"),
+    input_language: Optional[str] = Form(None)
 ):
     """Process a local file by path"""
 
@@ -672,7 +798,10 @@ async def process_local_file(
         "message": "Processing started...",
         "output_files": None,
         "error": None,
-        "filename": path.name
+        "filename": path.name,
+        "target_language": target_language,
+        "translate": translate,
+        "input_language": input_language
     }
 
     # Start background processing
@@ -682,7 +811,8 @@ async def process_local_file(
         path,
         target_language,
         translate,
-        model_size
+        model_size,
+        input_language
     )
 
     return {
@@ -701,22 +831,30 @@ async def download_subtitle(job_id: str, file_type: str):
     if job['status'] != 'completed':
         raise HTTPException(status_code=400, detail="Job not completed yet")
 
-    # Find the requested file
-    target_lang = job.get('target_language', 'original')
+    # Get the output suffix from job metadata
+    output_suffix = job.get('output_suffix', 'original')
+
+    # Determine the file path based on file_type
     if file_type == 'srt':
-        file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.srt"
+        file_path = OUTPUTS_DIR / f"{job_id}_{output_suffix}.srt"
         media_type = 'text/plain'
     elif file_type == 'vtt':
-        file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.vtt"
+        file_path = OUTPUTS_DIR / f"{job_id}_{output_suffix}.vtt"
         media_type = 'text/plain'
     elif file_type == 'video':
-        file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.mp4"
+        file_path = OUTPUTS_DIR / f"{job_id}_{output_suffix}.mp4"
         media_type = 'video/mp4'
+    elif file_type == 'original_srt':
+        file_path = OUTPUTS_DIR / f"{job_id}_original.srt"
+        media_type = 'text/plain'
+    elif file_type == 'original_vtt':
+        file_path = OUTPUTS_DIR / f"{job_id}_original.vtt"
+        media_type = 'text/plain'
     else:
         raise HTTPException(status_code=400, detail="Invalid file type")
 
     if not file_path.exists():
-        raise HTTPException(status_code=404, detail="File not found")
+        raise HTTPException(status_code=404, detail=f"File not found: {file_path.name}")
 
     return FileResponse(
         path=str(file_path),
@@ -724,32 +862,40 @@ async def download_subtitle(job_id: str, file_type: str):
         media_type=media_type
     )
 
-@app.get("/api/jobs")
-async def list_jobs():
-    """List all jobs"""
-    return {"jobs": list(jobs.values())}
-
-@app.get("/api/preview/{job_id}")
-async def preview_video(job_id: str):
-    """Preview video with burned-in subtitles"""
+@app.get("/api/preview/{job_id}/{preview_type}")
+async def preview_video(job_id: str, preview_type: str):
+    """Preview video (input or output)"""
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[job_id]
-    if job['status'] != 'completed':
-        raise HTTPException(status_code=400, detail="Job not completed yet")
-
-    # Find the video file
-    target_lang = job.get('target_language', 'original')
-    file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.mp4"
-
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="Video file not found. Input may have been audio only.")
+    
+    if preview_type == 'input':
+        # Preview input video
+        file_path = Path(job.get('input_video_path', ''))
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="Input video not found")
+    elif preview_type == 'output':
+        # Preview output video with subtitles
+        if job['status'] != 'completed':
+            raise HTTPException(status_code=400, detail="Job not completed yet")
+        
+        output_suffix = job.get('output_suffix', 'original')
+        file_path = OUTPUTS_DIR / f"{job_id}_{output_suffix}.mp4"
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="Output video not found. Input may have been audio only.")
+    else:
+        raise HTTPException(status_code=400, detail="Invalid preview type")
 
     return FileResponse(
         path=str(file_path),
         media_type='video/mp4'
     )
+
+@app.get("/api/jobs")
+async def list_jobs():
+    """List all jobs"""
+    return {"jobs": list(jobs.values())}
 
 @app.delete("/api/jobs/{job_id}")
 async def delete_job(job_id: str):
@@ -763,12 +909,19 @@ async def delete_job(job_id: str):
         for file_path in job['output_files']:
             path = Path(file_path)
             if path.exists():
-                path.unlink()
+                try:
+                    path.unlink()
+                except Exception as e:
+                    logger.warning(f"Failed to delete file {file_path}: {e}")
 
     # Delete uploaded file
-    upload_path = UPLOADS_DIR / f"{job_id}{Path(job['filename']).suffix}"
+    upload_ext = get_file_extension(job.get('filename', ''))
+    upload_path = UPLOADS_DIR / f"{job_id}{upload_ext}"
     if upload_path.exists():
-        upload_path.unlink()
+        try:
+            upload_path.unlink()
+        except Exception as e:
+            logger.warning(f"Failed to delete upload {upload_path}: {e}")
 
     # Remove from jobs dict
     del jobs[job_id]
