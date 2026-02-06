@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import json
 import asyncio
+import platform
 from pathlib import Path
 from typing import Optional, List
 from datetime import datetime
@@ -84,9 +85,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount static files and templates
-app.mount("/static", StaticFiles(directory=str(BASE_DIR / 'frontend' / 'static')), name="static")
-templates = Jinja2Templates(directory=str(BASE_DIR / 'frontend' / 'templates'))
+# Templates (for dev mode)
+templates = None
+if (BASE_DIR / 'frontend' / 'templates').exists():
+    templates = Jinja2Templates(directory=str(BASE_DIR / 'frontend' / 'templates'))
 
 # Pydantic models
 class SubtitleRequest(BaseModel):
@@ -321,7 +323,7 @@ async def translate_text(text: str, target_language: str, source_language: str =
                     "Content-Type": "application/json"
                 },
                 json={
-                    "model": "glm-4-flash",
+                    "model": "glm-4",
                     "messages": [
                         {"role": "user", "content": prompt}
                     ],
@@ -399,6 +401,55 @@ def write_vtt(segments: List[dict], output_path: Path):
             f.write(f"{format_timestamp_vtt(seg['start'])} --> {format_timestamp_vtt(seg['end'])}\n")
             f.write(f"{seg['text']}\n\n")
 
+async def burn_subtitles_to_video(
+    video_path: Path,
+    subtitle_path: Path,
+    output_path: Path,
+    font_name: str = "Arial",
+    font_size: int = 24
+) -> bool:
+    """Burn subtitles into video using ffmpeg"""
+    try:
+        logger.info(f"Burning subtitles from {subtitle_path} into {output_path}")
+
+        # For subtitles filter with paths, we need to escape properly
+        # Use filename= prefix to specify the subtitle file
+        sub_path_str = str(subtitle_path).replace('\\', '\\\\').replace(':', '\\:')
+
+        # Build the subtitles filter
+        # Try to avoid special characters in path by using filename=
+        subtitles_filter = f"subtitles={sub_path_str}"
+
+        cmd = [
+            'ffmpeg', '-i', str(video_path),
+            '-vf', subtitles_filter,
+            '-c:a', 'copy',  # Copy audio without re-encoding
+            '-c:v', 'libx264',  # Use H.264 codec
+            '-preset', 'medium',  # Balance between speed and quality
+            '-crf', '23',  # Good quality
+            '-y', str(output_path)
+        ]
+
+        logger.info(f"Running ffmpeg with command: {' '.join(cmd)}")
+
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            logger.error(f"FFmpeg burn-in error: {stderr.decode()}")
+            return False
+
+        logger.info(f"Video with burned-in subtitles created: {output_path}")
+        return True
+
+    except Exception as e:
+        logger.error(f"Error burning subtitles: {e}")
+        return False
+
 async def process_subtitles(
     job_id: str,
     video_path: Path,
@@ -458,6 +509,19 @@ async def process_subtitles(
         vtt_path = OUTPUTS_DIR / f"{base_name}.vtt"
         write_vtt(segments, vtt_path)
 
+        # Step 5: Burn subtitles into video (if input was video)
+        video_output_path = None
+        if video_path.suffix.lower() in settings.allowed_video_extensions:
+            jobs[job_id]['message'] = 'Burning subtitles into video...'
+            jobs[job_id]['progress'] = 90
+
+            video_output_path = OUTPUTS_DIR / f"{base_name}.mp4"
+            success = await burn_subtitles_to_video(video_path, srt_path, video_output_path)
+
+            if not success:
+                logger.warning(f"Failed to burn subtitles for job {job_id}")
+                video_output_path = None
+
         # Clean up temporary audio file
         if video_path.suffix.lower() in settings.allowed_video_extensions and audio_path.exists():
             audio_path.unlink()
@@ -466,7 +530,10 @@ async def process_subtitles(
         jobs[job_id]['status'] = 'completed'
         jobs[job_id]['progress'] = 100
         jobs[job_id]['message'] = 'Processing complete!'
-        jobs[job_id]['output_files'] = [str(srt_path), str(vtt_path)]
+        output_files = [str(srt_path), str(vtt_path)]
+        if video_output_path and video_output_path.exists():
+            output_files.append(str(video_output_path))
+        jobs[job_id]['output_files'] = output_files
         jobs[job_id]['detected_language'] = detected_language
 
         logger.info(f"Job {job_id} completed successfully")
@@ -479,15 +546,6 @@ async def process_subtitles(
         jobs[job_id]['error'] = str(e)
 
 # API Routes
-@app.get("/")
-async def index(request: Request):
-    """Serve the main web UI"""
-    return templates.TemplateResponse("index.html", {
-        "request": request,
-        "ffmpeg_available": FFMPEG_AVAILABLE,
-        "whisper_available": WHISPER_AVAILABLE
-    })
-
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
@@ -635,7 +693,7 @@ async def process_local_file(
 
 @app.get("/api/download/{job_id}/{file_type}")
 async def download_subtitle(job_id: str, file_type: str):
-    """Download a generated subtitle file"""
+    """Download a generated subtitle file or video"""
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -647,8 +705,13 @@ async def download_subtitle(job_id: str, file_type: str):
     target_lang = job.get('target_language', 'original')
     if file_type == 'srt':
         file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.srt"
+        media_type = 'text/plain'
     elif file_type == 'vtt':
         file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.vtt"
+        media_type = 'text/plain'
+    elif file_type == 'video':
+        file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.mp4"
+        media_type = 'video/mp4'
     else:
         raise HTTPException(status_code=400, detail="Invalid file type")
 
@@ -658,13 +721,35 @@ async def download_subtitle(job_id: str, file_type: str):
     return FileResponse(
         path=str(file_path),
         filename=file_path.name,
-        media_type='text/plain'
+        media_type=media_type
     )
 
 @app.get("/api/jobs")
 async def list_jobs():
     """List all jobs"""
     return {"jobs": list(jobs.values())}
+
+@app.get("/api/preview/{job_id}")
+async def preview_video(job_id: str):
+    """Preview video with burned-in subtitles"""
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = jobs[job_id]
+    if job['status'] != 'completed':
+        raise HTTPException(status_code=400, detail="Job not completed yet")
+
+    # Find the video file
+    target_lang = job.get('target_language', 'original')
+    file_path = OUTPUTS_DIR / f"{job_id}_{target_lang}.mp4"
+
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Video file not found. Input may have been audio only.")
+
+    return FileResponse(
+        path=str(file_path),
+        media_type='video/mp4'
+    )
 
 @app.delete("/api/jobs/{job_id}")
 async def delete_job(job_id: str):
@@ -690,6 +775,15 @@ async def delete_job(job_id: str):
 
     return {"message": "Job deleted successfully"}
 
+# Mount static files (AFTER all API routes are defined)
+if (BASE_DIR / 'frontend' / 'dist').exists():
+    # Production: serve Vite build
+    app.mount("/", StaticFiles(directory=str(BASE_DIR / 'frontend' / 'dist'), html=True), name="frontend")
+else:
+    # Development: serve static assets if they exist
+    if (BASE_DIR / 'frontend' / 'static').exists():
+        app.mount("/static", StaticFiles(directory=str(BASE_DIR / 'frontend' / 'static')), name="static")
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8001)
